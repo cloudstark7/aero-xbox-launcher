@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pkg.tar.zst/
+src/*
+!src/xbox-launcher
+!src/xbox-launcher.desktop

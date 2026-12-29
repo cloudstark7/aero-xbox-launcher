@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Xbox Tile Launcher
+GenericName=Fullscreen Tile Application Menu
+Comment=Xbox Series S style fullscreen tile launcher
+Exec=xbox-launcher
+Terminal=false
+Categories=Utility;System;
+Keywords=launcher;menu;xbox;tiles;
+NoDisplay=false

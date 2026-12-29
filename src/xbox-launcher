@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""Xbox Series S style fullscreen tile launcher for Hyprland (GTK3/Wayland)."""
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+os.environ.setdefault("GDK_BACKEND", "wayland")
+
+
+def ensure_pygobject():
+    """Use system PyGObject, falling back to a user-local install via installer.sh."""
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, GLib, Gtk  # noqa: F401
+        return
+    except (ImportError, ValueError, RuntimeError):
+        pass
+    if os.environ.get("_AERO_LOCAL_GI_TRIED") == "1":
+        raise
+    os.environ["_AERO_LOCAL_GI_TRIED"] = "1"
+    local = os.path.expanduser("~/.local")
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = local + "/lib" + (
+        ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    env["GI_TYPELIB_PATH"] = (
+        local + "/lib/girepository-1.0:/usr/lib/girepository-1.0:/usr/lib64/girepository-1.0"
+        + (":" + env["GI_TYPELIB_PATH"] if env.get("GI_TYPELIB_PATH") else ""))
+    for p in sorted(Path(local, "lib").glob("python*/site-packages")):
+        env["PYTHONPATH"] = str(p) + (
+            ":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        break
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+ensure_pygobject()
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+DESKTOP_DIRS = [
+    Path("/usr/share/applications"),
+    Path(os.path.expanduser("~/.local/share/applications")),
+]
+
+SKIP_PATTERNS = (
+    "geo-handler", "kcm_", "pinentry", "polkit", "kwalletd", "ksecretd",
+    "kiod6", "knewstuff", "ktelnetservice", "uuctl", "qv4l2", "qvidcap",
+    "Xwayland", "kproxy", "webshortcuts", "trash.desktop",
+)
+
+FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
+
+PINNED_CMDS = ["firefox", "kitty", "dolphin", "htop", "vim", "aero-launcher"]
+
+# Xbox Series S dashboard palette with an Aero gloss highlight
+TILE_THEMES = {
+    "firefox":        ("linear-gradient(160deg, #1ea1e8 0%, #0753a8 100%)", "#8fe6ff"),
+    "kitty":          ("linear-gradient(160deg, #19c7c0 0%, #076a7d 100%)", "#9bfdf3"),
+    "dolphin":        ("linear-gradient(160deg, #7ed321 0%, #107c10 100%)", "#d6ff9b"),
+    "htop":           ("linear-gradient(160deg, #00b7c3 0%, #075d80 100%)", "#a3f7ff"),
+    "vim":            ("linear-gradient(160deg, #4aa832 0%, #165c28 100%)", "#c8f7a8"),
+    "aero-launcher":  ("linear-gradient(160deg, #33ccff 0%, #107c10 100%)", "#d8fcff"),
+    "xbox-launcher":  ("linear-gradient(160deg, #9bcb3c 0%, #107c10 100%)", "#e6ffb8"),
+    "power-suspend":  ("linear-gradient(160deg, #35c8ff 0%, #0b5a9c 100%)", "#9beeff"),
+    "power-poweroff": ("linear-gradient(160deg, #ff7b5c 0%, #a81d1d 100%)", "#ffc0a8"),
+    "power-reboot":   ("linear-gradient(160deg, #9bcb3c 0%, #107c10 100%)", "#d6ff9b"),
+    "power-logout":   ("linear-gradient(160deg, #1ea1e8 0%, #0a3f78 100%)", "#9ad8ff"),
+}
+DEFAULT_THEME = ("linear-gradient(160deg, #1c6ea4 0%, #103554 100%)", "#9ad8ff")
+
+# Power / session actions shown in the persistent dock and in search results
+POWER_ACTIONS = [
+    {"id": "suspend",  "name": "Uyku Modu",      "comment": "Bilgisayarı uykuya al",
+     "icon": "system-suspend",   "cmd": "loginctl suspend",
+     "prompt": "Bilgisayar uyku moduna alınsın mı?", "confirm": "Uykuya Al"},
+    {"id": "poweroff", "name": "Kapat",          "comment": "Bilgisayarı kapat",
+     "icon": "system-shutdown",  "cmd": "loginctl poweroff",
+     "prompt": "Bilgisayar kapatılsın mı?", "confirm": "Kapat"},
+    {"id": "reboot",   "name": "Yeniden Başlat", "comment": "Bilgisayarı yeniden başlat",
+     "icon": "system-reboot",    "cmd": "loginctl reboot",
+     "prompt": "Bilgisayar yeniden başlatılsın mı?", "confirm": "Yeniden Başlat"},
+    {"id": "logout",   "name": "Oturumu Kapat",  "comment": "Hyprland oturumundan çık",
+     "icon": "system-log-out",   "cmd": "hyprctl dispatch 'hl.dsp.exit()'",
+     "prompt": "Hyprland oturumu kapatılsın mı?", "confirm": "Çıkış"},
+]
+
+CSS = """
+window {
+    background: transparent;
+    color: #f2fbff;
+    font-family: "Adwaita Sans", "Adwaita Mono", sans-serif;
+}
+#headerbar {
+    background: linear-gradient(180deg, rgba(10, 30, 50, 0.62), rgba(8, 20, 34, 0.42));
+    border-bottom: 2px solid rgba(0, 183, 230, 0.35);
+    padding: 10px 34px;
+}
+#logo {
+    font-size: 30px;
+    font-weight: bold;
+    color: #ffffff;
+    background: radial-gradient(circle at 35% 30%, #b6f36c, #107c10 70%);
+    border-radius: 999px;
+    border: 2px solid rgba(220, 255, 190, 0.75);
+    min-width: 46px;
+    min-height: 46px;
+}
+#title {
+    font-size: 20px;
+    font-weight: bold;
+    color: #f4fcff;
+    letter-spacing: 1px;
+}
+#subtitle {
+    font-size: 12px;
+    color: #7fd8ff;
+}
+#keyhint {
+    font-size: 12px;
+    color: #b8e9ff;
+    background: rgba(0, 183, 230, 0.14);
+    border: 1px solid rgba(0, 183, 230, 0.4);
+    border-radius: 999px;
+    padding: 6px 14px;
+}
+#search {
+    background: rgba(9, 26, 44, 0.9);
+    color: #ffffff;
+    border: 2px solid rgba(0, 183, 230, 0.45);
+    border-radius: 999px;
+    padding: 10px 20px;
+    font-size: 15px;
+    min-width: 460px;
+}
+#search:focus {
+    border-color: #8ef6ff;
+    background: rgba(14, 42, 68, 0.95);
+}
+#section {
+    font-size: 13px;
+    font-weight: bold;
+    color: #c8f57a;
+    letter-spacing: 2px;
+    padding: 5px 14px 5px 10px;
+    border-left: 4px solid #9bcb3c;
+    border-radius: 6px;
+    background: rgba(6, 22, 38, 0.72);
+}
+.tile {
+    border-radius: 18px;
+    border: 2px solid rgba(255, 255, 255, 0.14);
+    padding: 16px;
+    color: #ffffff;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 2px 0 rgba(255, 255, 255, 0.28);
+    outline: none;
+}
+.tile:focus, .tile:hover {
+    border: 3px solid #ffffff;
+}
+#tile-name {
+    font-size: 16px;
+    font-weight: bold;
+    color: #ffffff;
+}
+#tile-sub {
+    font-size: 11px;
+    color: rgba(230, 250, 255, 0.82);
+}
+.tile.small #tile-name {
+    font-size: 14px;
+}
+#tile-icon {
+    color: #ffffff;
+}
+#letter {
+    font-size: 34px;
+    font-weight: bold;
+    color: rgba(255, 255, 255, 0.92);
+}
+.tile.small #letter {
+    font-size: 26px;
+}
+#empty {
+    font-size: 16px;
+    color: #9bcb3c;
+    padding: 32px;
+}
+#powerbar {
+    background: linear-gradient(180deg, rgba(8, 26, 44, 0.78), rgba(5, 16, 28, 0.88));
+    border-top: 2px solid rgba(0, 183, 230, 0.35);
+    padding: 10px 34px;
+}
+#power-label {
+    font-size: 12px;
+    font-weight: bold;
+    color: #9bcb3c;
+    letter-spacing: 2px;
+}
+#power-dock-btn {
+    border-radius: 12px;
+    border: 2px solid rgba(255, 255, 255, 0.18);
+    padding: 7px 16px;
+    color: #ffffff;
+    font-weight: bold;
+    font-size: 13px;
+    box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.25);
+    outline: none;
+}
+#power-dock-btn:focus, #power-dock-btn:hover {
+    border: 3px solid #ffffff;
+    box-shadow: 0 0 0 4px rgba(0, 183, 230, 0.6),
+                inset 0 2px 0 rgba(255, 255, 255, 0.45);
+}
+#power-dialog {
+    background: rgba(10, 30, 50, 0.96);
+    color: #f2fbff;
+    border: 2px solid rgba(0, 183, 230, 0.55);
+    border-radius: 18px;
+    padding: 12px;
+}
+#power-dialog-title {
+    font-size: 20px;
+    font-weight: bold;
+    color: #ffffff;
+}
+#power-dialog-sub {
+    font-size: 13px;
+    color: #9fdcff;
+}
+#power-dialog .button {
+    border-radius: 10px;
+    padding: 8px 22px;
+    font-weight: bold;
+}
+"""
+
+
+def parse_desktop(path):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    entry = {}
+    in_entry = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if in_entry and "=" in line:
+            k, v = line.split("=", 1)
+            entry[k.strip()] = v.strip()
+    if entry.get("NoDisplay", "").lower() == "true" or entry.get("Hidden", "").lower() == "true":
+        return None
+    name = entry.get("Name", "")
+    cmd = FIELD_CODE_RE.sub("", entry.get("Exec", "")).strip()
+    if not name or not cmd:
+        return None
+    if entry.get("TryExec") and not shutil.which(entry["TryExec"]):
+        return None
+    return {
+        "name": name,
+        "cmd": cmd,
+        "icon": entry.get("Icon", ""),
+        "comment": entry.get("Comment") or entry.get("GenericName") or "",
+        "term": entry.get("Terminal", "").lower() == "true",
+        "key": cmd.split()[0].rsplit("/", 1)[-1].lower(),
+    }
+
+
+def escape_cmd(cmd):
+    return shlex.split(cmd)[0].rsplit("/", 1)[-1].lower()
+
+
+def load_apps():
+    apps = []
+    seen = set()
+    for directory in DESKTOP_DIRS:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.desktop")):
+            if any(p.lower() in path.name.lower() or p in path.name for p in SKIP_PATTERNS):
+                continue
+            app = parse_desktop(path)
+            if not app:
+                continue
+            key = app["name"].casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            app["tile_key"] = escape_cmd(app["cmd"])
+            apps.append(app)
+    for name, comment, cmd, term in [
+        ("htop", "System monitor", "htop", True),
+        ("vim", "Text editor", "vim", True),
+        ("grim", "Ekran görüntüsü al", "grim ~/Pictures/shot-$(date +%s).png", True),
+        ("hyprpaper", "Duvar kağıdı", "hyprpaper", True),
+    ]:
+        if shutil.which(shlex.split(cmd)[0]) and name.casefold() not in seen:
+            seen.add(name.casefold())
+            apps.append({"name": name, "cmd": cmd, "icon": "", "comment": comment,
+                         "term": term, "key": name.lower(), "tile_key": name.lower()})
+    for action in POWER_ACTIONS:
+        apps.append({
+            "name": action["name"],
+            "cmd": action["cmd"],
+            "icon": action["icon"],
+            "comment": action["comment"],
+            "term": False,
+            "key": "power",
+            "tile_key": "power-" + action["id"],
+            "power": action,
+        })
+    apps.sort(key=lambda a: a["name"].casefold())
+    return apps
+
+
+def theme_for(app):
+    key = app.get("tile_key", "")
+    for k, theme in TILE_THEMES.items():
+        if key == k or k in app["cmd"].lower():
+            return theme
+    return DEFAULT_THEME
+
+
+def make_icon_widget(app, small=False):
+    name = app.get("icon", "")
+    icon_theme = Gtk.IconTheme.get_default()
+    size = Gtk.IconSize.BUTTON if small else Gtk.IconSize.DIALOG
+    if name:
+        for candidate in (name, name + "-symbolic", name.split("-")[0]):
+            if icon_theme.has_icon(candidate):
+                img = Gtk.Image.new_from_icon_name(candidate, size)
+                img.set_name("tile-icon")
+                return img
+    label = Gtk.Label(label=(app["name"][:1] or "?").upper())
+    label.set_name("letter")
+    return label
+
+
+def hypr_eval(code):
+    """Send a Lua snippet to the running Hyprland instance (best effort)."""
+    try:
+        subprocess.run(["hyprctl", "eval", code], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_power_command(cmd):
+    """Run the system power/session action detached from the launcher."""
+    try:
+        subprocess.Popen(["bash", "-lc", cmd], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+    return False
+
+
+def launch_app(app, window=None):
+    if app.get("power") and window is not None:
+        window.confirm_power(app["power"])
+        return
+    cmd = app["cmd"]
+    if app["term"]:
+        argv = ["kitty", "--title", app["name"], "-e", "bash", "-lc", cmd]
+    else:
+        argv = ["bash", "-lc", cmd]
+    env = os.environ.copy()
+    env["AERO_TILE_APP"] = "1"
+    try:
+        subprocess.Popen(argv, start_new_session=True, env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+    # Also covers already-running single-instance apps (e.g. Firefox)
+    hypr_eval("_G.aeroTileLaunchTime = os.time()")
+    gtk_app = Gtk.Application.get_default()
+    if gtk_app:
+        gtk_app.quit()
+    else:
+        Gtk.main_quit()
+
+
+class XboxLauncher(Gtk.Window):
+    COLUMNS = 6
+
+    def __init__(self, application=None):
+        super().__init__(title="Aero Xbox Launcher", application=application)
+        self.app = application
+        self.set_decorated(False)
+        rgba_visual = Gdk.Screen.get_default().get_rgba_visual()
+        if rgba_visual is not None:
+            self.set_visual(rgba_visual)
+        self.set_app_paintable(True)
+        self.fullscreen()
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.apps = load_apps()
+        self.visible = list(self.apps)
+        self.cells = {}          # (row, col) -> button
+        self.cell_app = {}       # button -> app
+        self.focus_rc = (0, 0)
+
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", lambda w: self.quit())
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(root)
+        root.pack_start(self.build_header(), False, False, 0)
+        root.pack_start(self.build_search(), False, False, 0)
+
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_vexpand(True)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        content.set_margin_start(34)
+        content.set_margin_end(34)
+        content.set_margin_top(10)
+        content.set_margin_bottom(30)
+        self.scroll.add(content)
+        root.pack_start(self.scroll, True, True, 0)
+        root.pack_start(self.build_powerbar(), False, False, 0)
+
+        self.pinned_label = self.section_label("SABİTLENENLER")
+        self.grid_pinned = Gtk.Grid()
+        self.grid_pinned.set_hexpand(True)
+        self.grid_pinned.set_column_spacing(14)
+        self.grid_pinned.set_row_spacing(14)
+        self.grid_pinned.set_column_homogeneous(False)
+        content.pack_start(self.pinned_label, False, False, 0)
+        content.pack_start(self.grid_pinned, False, False, 0)
+
+        self.all_label = self.section_label("TÜM UYGULAMALAR")
+        self.grid_all = Gtk.Grid()
+        self.grid_all.set_hexpand(True)
+        self.grid_all.set_column_spacing(14)
+        self.grid_all.set_row_spacing(14)
+        self.grid_all.set_column_homogeneous(False)
+        content.pack_start(self.all_label, False, False, 0)
+        content.pack_start(self.grid_all, False, False, 0)
+
+        self.empty_label = Gtk.Label(label="Eşleşen uygulama bulunamadı")
+        self.empty_label.set_name("empty")
+        self.empty_label.set_no_show_all(True)
+        content.pack_start(self.empty_label, False, False, 0)
+
+        self.render_tiles()
+        GLib.timeout_add_seconds(15, self.update_clock)
+
+    def build_header(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        bar.set_name("headerbar")
+        logo = Gtk.Label(label="X")
+        logo.set_name("logo")
+        bar.pack_start(logo, False, False, 0)
+
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="AERO  //  XBOX SERIES S LAUNCHER", xalign=0)
+        title.set_name("title")
+        sub = Gtk.Label(label="Kurulu uygulamalar · Frutiger Aero Edition", xalign=0)
+        sub.set_name("subtitle")
+        texts.pack_start(title, False, False, 0)
+        texts.pack_start(sub, False, False, 0)
+        bar.pack_start(texts, False, False, 0)
+
+        bar.pack_start(Gtk.Box(), True, True, 0)
+        self.clock = Gtk.Label(label="")
+        self.clock.set_name("subtitle")
+        self.update_clock()
+        bar.pack_end(self.hint_label("CTRL+SHIFT+ESC  ·  MENÜYE DÖN"), False, False, 0)
+        bar.pack_end(self.hint_label("CTRL+ESC  ·  ÇIKIŞ"), False, False, 0)
+        bar.pack_end(self.clock, False, False, 0)
+        return bar
+
+    def hint_label(self, text):
+        lbl = Gtk.Label(label=text)
+        lbl.set_name("keyhint")
+        return lbl
+
+    def update_clock(self):
+        from datetime import datetime
+        self.clock.set_text(datetime.now().strftime("%H:%M"))
+        return True
+
+    def build_search(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(6)
+        box.set_margin_start(34)
+        box.set_margin_end(34)
+        box.pack_start(Gtk.Box(), True, True, 0)
+        self.search = Gtk.SearchEntry()
+        self.search.set_name("search")
+        self.search.set_placeholder_text("Uygulama ara...  (yazmaya başla)")
+        self.search.connect("changed", self.on_search_changed)
+        box.pack_start(self.search, False, False, 0)
+        box.pack_start(Gtk.Box(), True, True, 0)
+        return box
+
+    def section_label(self, text):
+        lbl = Gtk.Label(label=text, xalign=0)
+        lbl.set_name("section")
+        return lbl
+
+    def build_powerbar(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bar.set_name("powerbar")
+        lbl = Gtk.Label(label="GÜÇ / OTURUM", xalign=0)
+        lbl.set_name("power-label")
+        bar.pack_start(lbl, False, False, 0)
+        bar.pack_start(Gtk.Box(), True, True, 0)
+        for action in POWER_ACTIONS:
+            bg, accent = theme_for({"tile_key": "power-" + action["id"], "cmd": ""})
+            btn = Gtk.Button()
+            btn.set_name("power-dock-btn")
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            css = f"""
+                #power-dock-btn {{
+                    background: {bg};
+                    box-shadow: 0 6px 18px rgba(0,0,0,0.4),
+                                inset 0 2px 0 rgba(255,255,255,0.3);
+                }}
+                #power-dock-btn:focus, #power-dock-btn:hover {{
+                    box-shadow: 0 0 0 4px rgba({self.accent_rgb(accent)},0.75),
+                                0 8px 24px rgba({self.accent_rgb(accent)},0.45),
+                                inset 0 2px 0 rgba(255,255,255,0.5);
+                }}
+            """
+            provider = Gtk.CssProvider()
+            provider.load_from_data(css.encode("utf-8"))
+            btn.get_style_context().add_provider(
+                provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+            )
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            icon = make_icon_widget({"name": action["name"], "icon": action["icon"]}, small=True)
+            inner.pack_start(icon, False, False, 0)
+            inner.pack_start(Gtk.Label(label=action["name"]), False, False, 0)
+            btn.add(inner)
+            btn.connect("clicked", lambda b, a=action: self.confirm_power(a))
+            bar.pack_end(btn, False, False, 0)
+        return bar
+
+    def confirm_power(self, action):
+        dialog = Gtk.Dialog(title=action["name"], transient_for=self, flags=Gtk.DialogFlags.MODAL)
+        dialog.set_name("power-dialog")
+        dialog.set_decorated(False)
+        dialog.set_default_size(480, -1)
+        dialog.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        dialog.add_buttons("Vazgeç", Gtk.ResponseType.CANCEL,
+                           action["confirm"], Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+
+        content = dialog.get_content_area()
+        content.set_spacing(10)
+        content.set_margin_start(28)
+        content.set_margin_end(28)
+        content.set_margin_top(26)
+        content.set_margin_bottom(12)
+        title = Gtk.Label(label=action["prompt"], xalign=0)
+        title.set_name("power-dialog-title")
+        sub = Gtk.Label(label=action["comment"] + " · kaydedilmemiş işler kaybolabilir", xalign=0)
+        sub.set_name("power-dialog-sub")
+        content.pack_start(title, False, False, 0)
+        content.pack_start(sub, False, False, 0)
+        dialog.show_all()
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self.execute_power(action)
+
+    def execute_power(self, action):
+        self.quit()
+        GLib.timeout_add(250, run_power_command, action["cmd"])
+        return False
+
+    def make_tile(self, app, small=False):
+        bg, accent = theme_for(app)
+        btn = Gtk.Button()
+        btn.set_name("tile")
+        btn.get_style_context().add_class("tile")
+        if small:
+            btn.get_style_context().add_class("small")
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_can_focus(True)
+        css = f"""
+            .tile {{
+                background: {bg};
+                box-shadow: 0 8px 24px rgba(0,0,0,0.45),
+                            inset 0 2px 0 rgba(255,255,255,0.28),
+                            inset 0 -40px 60px rgba(0,0,0,0.12);
+            }}
+            .tile:focus, .tile:hover {{
+                box-shadow: 0 0 0 4px rgba(0,183,230,0.65),
+                            0 12px 34px rgba({self.accent_rgb(accent)},0.5),
+                            inset 0 2px 0 rgba(255,255,255,0.5);
+            }}
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css.encode("utf-8"))
+        btn.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        inner.set_halign(Gtk.Align.FILL)
+        inner.set_valign(Gtk.Align.END if small else Gtk.Align.CENTER)
+        icon = make_icon_widget(app, small)
+        icon.set_halign(Gtk.Align.START)
+        inner.pack_start(icon, False, False, 0)
+        name = Gtk.Label(label=app["name"], xalign=0)
+        name.set_name("tile-name")
+        name.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        inner.pack_start(name, False, False, 0)
+        sub = Gtk.Label(label=app["comment"][:42] or app["cmd"][:42], xalign=0)
+        sub.set_name("tile-sub")
+        sub.set_ellipsize(3)
+        inner.pack_start(sub, False, False, 0)
+        btn.add(inner)
+        btn.set_size_request(190, 84 if small else 132)
+        btn.connect("clicked", lambda b, a=app: launch_app(a, self))
+        self.cell_app[btn] = app
+        return btn
+
+    @staticmethod
+    def accent_rgb(hex_color):
+        h = hex_color.lstrip("#")
+        return ", ".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4))
+
+    def clear_grids(self):
+        for grid in (self.grid_pinned, self.grid_all):
+            for child in grid.get_children():
+                grid.remove(child)
+        self.cells.clear()
+        self.cell_app.clear()
+
+    def render_tiles(self):
+        self.clear_grids()
+        q = self.search.get_text().strip().casefold()
+        tokens = q.split()
+        if tokens:
+            self.visible = [a for a in self.apps
+                            if all(t in (a["name"] + " " + a["comment"] + " " + a["cmd"]).casefold()
+                                   for t in tokens)]
+        else:
+            self.visible = list(self.apps)
+
+        pinned = [a for a in self.visible if a["tile_key"] in PINNED_CMDS]
+        pinned.sort(key=lambda a: PINNED_CMDS.index(a["tile_key"])
+                    if a["tile_key"] in PINNED_CMDS else 99)
+        rest = [a for a in self.visible if a not in pinned]
+
+        self.pinned_label.set_visible(bool(pinned))
+        self.grid_pinned.set_visible(bool(pinned))
+        self.all_label.set_visible(bool(rest))
+        self.grid_all.set_visible(bool(rest))
+        self.empty_label.set_visible(not self.visible)
+
+        for i, app in enumerate(pinned[: self.COLUMNS]):
+            btn = self.make_tile(app, small=False)
+            self.grid_pinned.attach(btn, i, 0, 1, 1)
+            self.cells[(0, i)] = btn
+
+        for i, app in enumerate(rest):
+            row, col = divmod(i, self.COLUMNS)
+            btn = self.make_tile(app, small=True)
+            self.grid_all.attach(btn, col, row, 1, 1)
+            self.cells[(row + 1, col)] = btn
+
+        self.show_all()
+        self.empty_label.set_visible(not self.visible)
+        self.focus_rc = (0, 0)
+        self.focus_cell(0, 0)
+
+    def on_search_changed(self, entry):
+        self.render_tiles()
+
+    def max_col_in_row(self, row):
+        return max((c for (r, c) in self.cells if r == row), default=-1)
+
+    def focus_cell(self, row, col):
+        if row == 0:
+            max_col = self.max_col_in_row(0)
+        else:
+            max_col = self.COLUMNS - 1
+        if max_col < 0:
+            return
+        col = max(0, min(col, max_col))
+        max_row = max((r for (r, _) in self.cells), default=0)
+        row = max(0, min(row, max_row))
+        while (row, col) not in self.cells and col > 0:
+            col -= 1
+        if (row, col) in self.cells:
+            self.focus_rc = (row, col)
+            self.cells[(row, col)].grab_focus()
+
+    def quit(self):
+        if self.app:
+            self.app.quit()
+        else:
+            Gtk.main_quit()
+
+    def on_key_press(self, widget, event):
+        keyval = event.keyval
+        state = event.state
+        if keyval == Gdk.KEY_Escape:
+            self.quit()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            focused = self.get_focus()
+            if focused in self.cell_app:
+                launch_app(self.cell_app[focused], self)
+                return True
+        # Typing anywhere jumps to search (Xbox instant search)
+        if isinstance(event.string, str) and event.string.isprintable() and not (state & Gdk.ModifierType.CONTROL_MASK):
+            if self.get_focus() is not self.search:
+                self.search.grab_focus()
+                self.search.insert_text(event.string, -1)
+                return True
+        row, col = self.focus_rc
+        if keyval == Gdk.KEY_Right:
+            self.focus_cell(row, col + 1)
+            return True
+        if keyval == Gdk.KEY_Left:
+            self.focus_cell(row, col - 1)
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_Up):
+            dy = 1 if keyval == Gdk.KEY_Down else -1
+            target = row + dy
+            while 0 <= target <= max((r for (r, _) in self.cells), default=0):
+                if self.max_col_in_row(target) >= 0:
+                    self.focus_cell(target, col)
+                    return True
+                target += dy
+            return True
+        return False
+
+
+if __name__ == "__main__":
+    GLib.set_prgname("xbox-launcher")
+    Gdk.set_program_class("xbox-launcher")
+    app = Gtk.Application()
+    win = None
+
+    def on_activate(application):
+        global win
+        if win is None:
+            win = XboxLauncher(application=application)
+            win.show_all()
+            GLib.idle_add(win.focus_cell, 0, 0)
+        else:
+            win.present()
+
+    app.connect("activate", on_activate)
+    app.run(None)

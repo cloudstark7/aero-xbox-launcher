@@ -1,0 +1,18 @@
+pkgbase = aero-xbox-launcher
+	pkgdesc = Xbox Series S style fullscreen tile launcher with Frutiger Aero styling for Hyprland (GTK3/Wayland)
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/cloudstark7/aero-xbox-launcher
+	arch = any
+	license = MIT
+	depends = gtk3
+	depends = python
+	depends = python-gobject
+	depends = adwaita-icon-theme
+	depends = systemd
+	optdepends = hyprland: fullscreen rules and Ctrl+Esc / Ctrl+Shift+Esc integration
+	optdepends = kitty: terminal applications launched from tiles
+	source = git+https://github.com/cloudstark7/aero-xbox-launcher.git#tag=v1.0.0
+	sha256sums = SKIP
+
+pkgname = aero-xbox-launcher
